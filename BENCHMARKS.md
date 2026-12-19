@@ -101,7 +101,9 @@ All runs at **131072 context**. A [research pass](https://github.com/ggml-org/ll
 - **`--no-host`:** it repacks the experts, but generation doesn't improve and prompt reading collapses.
 - **Quality check** (temperature 0, a reasoning prompt): without the cache, the output is byte-identical to round 1. With the cache, the wording diverges after ~20 tokens because cached experts run on the GPU and rounding differs. The final answers and their structure are the same and correct.
 
-**New default in `nano.sh`:** `-cmoe -lm none --moe-cache-mib 256 --moe-cache-cpu-share 0.8 -t 8` pinned one per performance core, measured **51.1 tok/s and 870 tok/s prompt** at 131k context. Use `--moe-cache 512` for 52 tok/s if ~250 MB more VRAM is free.
+**`nano.sh --fast`:** `-cmoe -lm none --moe-cache-mib 256 --moe-cache-cpu-share 0.8 -t 8` pinned one per performance core, measured **51.1 tok/s and 870 tok/s prompt** at 131k context. Add `--moe-cache 512` for 52 tok/s if ~250 MB more VRAM is free.
+
+The default stays the round 1 setup (mmap, no cache, 16 threads pinned, ~40 tok/s): it keeps the model's RAM reclaimable, starts quickly and leaves more VRAM to other apps. The README's [Default or fast?](README.md#default-or-fast) section compares them.
 
 ### Code review of the nemochonk path in llama.cpp
 

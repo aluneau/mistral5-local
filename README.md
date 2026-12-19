@@ -40,7 +40,7 @@ The model is a 95B-parameter mixture-of-experts: 512 experts, of which 10 are us
 
 ### Where the model sits in RAM
 
-By default the weights are loaded into pinned RAM, so `free -h` shows ~50 GB as "used". With `--mmap`, llama.cpp **memory-maps** the model file instead. Linux counts those pages as `buff/cache`, not `used`, even while the model is using them. To check:
+By default llama.cpp **memory-maps** the model file. Linux counts those pages as `buff/cache`, not `used`, even while the model is using them, and can reclaim them if another program needs the RAM. With `--ram` or `--fast`, the weights are copied into pinned RAM instead, so `free -h` shows ~50 GB as "used". To check:
 
 ```bash
 ./nano.sh status                         # RssFile = model pages in RAM
@@ -61,18 +61,19 @@ Model server options (`./nano.sh start ...`, also accepted by `./mistral.sh up .
 
 | Option | What it does |
 |---|---|
-| `--ram` | Load the weights into pinned RAM (default; ~70 s start). Needed for the expert cache's full speed. |
-| `--mmap` | Memory-map the file instead. Faster start, slower prompts. |
-| `--moe-cache MIB` | Size of the GPU expert cache (default 256; 512 if VRAM allows; 0 disables it). |
+| `--fast` | Fastest setup: `--ram` + 256 MiB GPU expert cache + one thread per performance core. See [Default or fast?](#default-or-fast). |
+| `--ram` | Load the weights into pinned RAM (~70 s start, ~25% faster prompts). |
+| `--mmap` | Memory-map the file (default). Fast start, RAM stays reclaimable. |
+| `--moe-cache MIB` | Size of the GPU expert cache (default 0, 256 with `--fast`, 512 if VRAM allows). |
 | `--long` | 262k-token context on a 10 GB GPU (experimental, see below). |
 | `--ctx N` | Total context in tokens, shared by all slots (default 131072). |
 | `--slots N` | Parallel conversations (default 2). |
-| `--threads N` / `--no-pin` | CPU threads (default: one per performance core, pinned); disable pinning. |
+| `--threads N` / `--no-pin` | CPU threads (default: the performance cores, pinned); disable pinning. |
 | `--effort low\|high\|max` | Default reasoning effort (default `low`). |
 | `--port N` | API port (default 8080). |
 | `-- ARGS` | Pass the rest to `llama-server`. |
 
-To keep your preferences, edit `mistral.env`, which `setup.sh` creates from [`mistral.env.example`](mistral.env.example). For example, set `NANO_LOAD=ram` or `WEBUI_HOST=0.0.0.0` there.
+To keep your preferences, edit `mistral.env`, which `setup.sh` creates from [`mistral.env.example`](mistral.env.example). For example, set `NANO_FAST=1` or `WEBUI_HOST=0.0.0.0` there.
 
 ### Using the API directly
 
@@ -93,17 +94,38 @@ Measured at the default 131k context on an i7-14700K, 94 GiB DDR5-5600 and an RT
 | Configuration | Generation | Prompt reading |
 |---|---|---|
 | first version (`-ot exps=CPU`, 8 threads, mmap) | 37.9 tok/s | 723 tok/s |
-| + threads pinned to the performance cores | 40.1 tok/s | ~710 tok/s |
-| **default now**: + GPU expert cache 256 MiB, pinned RAM, one thread per performance core | **51.1 tok/s** | **870 tok/s** |
-| `--moe-cache 512` (needs ~250 MB more VRAM) | 52.1 tok/s | 880 tok/s |
+| **default**: + threads pinned to the performance cores | **40.1 tok/s** | **~710 tok/s** |
+| `--ram` | 40.6 tok/s | 896 tok/s |
+| **`--fast`**: pinned RAM + GPU expert cache 256 MiB + one thread per performance core | **51.1 tok/s** | **870 tok/s** |
+| `--fast --moe-cache 512` (needs ~250 MB more VRAM) | 52.1 tok/s | 880 tok/s |
 
-That's **+35% generation and +20% prompt reading** over the first version, with the same model, quantization, sampling and context.
+`--fast` gives **+27% generation and +20% prompt reading** over the default, with the same model, quantization, sampling and context.
 
 - **The biggest win is llama.cpp's MoE expert cache.** It keeps the most used experts in VRAM and reuses the prompt compute buffer while generating. About 53% of expert reads hit the cache, and the CPU computes 80% of the misses instead of uploading them over PCIe.
 - **Answers stay equivalent.** Cached experts are computed on the GPU, so rounding differs slightly and the text is not bit-identical to running without the cache. Nothing is dropped and no quantization is reduced. In a temperature-0 check, the answers stayed the same and correct.
 - **Speculative decoding (MTP, n-gram) makes it slower here.** Generation is limited by RAM bandwidth, and checking several tokens at once reads many more experts.
 
 See [BENCHMARKS.md](BENCHMARKS.md) for every configuration tested and why.
+
+## Default or fast?
+
+The default keeps the machine usable for other things. `--fast` is the best setup measured, for when the PC is mostly running the model.
+
+| | Default (`./mistral.sh up`) | Fast (`./mistral.sh up --fast`) |
+|---|---|---|
+| Generation | ~40 tok/s | **~51 tok/s** (52 with `--moe-cache 512`) |
+| Prompt reading | ~710 tok/s | **~870 tok/s** |
+| Startup | a few seconds once the file is in the page cache | ~70 s every time |
+| RAM | ~53 GB in `buff/cache`: Linux can reclaim it, and stops and restarts are cheap | ~50 GB pinned as `used`: other programs can't get it back while the server runs |
+| VRAM (10 GB GPU, 131k context) | ~9.0 GB | ~9.3 GB (~9.6 GB with 512): close browsers and game launchers first, or it fails with `out of memory` |
+| CPU | the 8 performance cores, both hardware threads each | one thread per performance core |
+| Output | reference | equivalent answers, not bit-identical: cached experts run on the GPU, so rounding differs slightly |
+
+Neither changes the model, its quantization, the number of experts or the reasoning effort.
+
+**How `--fast` works:** llama.cpp's MoE expert cache (`--moe-cache-mib 256`) keeps the most used experts in VRAM, so about 53% of expert reads skip RAM. It also reuses the prompt compute buffer while generating. For the misses, the CPU computes 80% from RAM (`--moe-cache-cpu-share 0.8`), because reading RAM is faster than uploading the expert over PCIe. Pinned RAM (`-lm none`) is what lets the cache reach that speed.
+
+To make it permanent, put `NANO_FAST=1` in `mistral.env`. If it doesn't fit in VRAM, use the default.
 
 ## Context length
 
@@ -148,7 +170,7 @@ Downloaded or generated and not in git: `llama.cpp/`, `models/`, `data/`, `run/`
 
 ## Troubleshooting
 
-- **`out of memory` when starting:** other apps (browser, game launchers) are using VRAM. Close them, or start with `--moe-cache 0` (~40 tok/s) or a smaller `--ctx`.
+- **`out of memory` when starting:** other apps (browser, game launchers) are using VRAM. Close them, or start without `--fast`, or with a smaller `--ctx`.
 - **The UI shows no model:** the model server isn't running (`./nano.sh status`). Start it, then reload the page.
 - **Slow start after a reboot:** the 53 GB model file is read from disk the first time. Later starts take ~70 s.
 - **Logs:** `./nano.sh logs` (model) and `./webui.sh logs` (UI). The model log is `run/nano.log`.

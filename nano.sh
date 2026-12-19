@@ -13,10 +13,11 @@ SLOTS="${NANO_SLOTS:-2}"
 THREADS="${NANO_THREADS:-}"
 PIN="${NANO_PIN:-auto}"
 EFFORT="${NANO_EFFORT:-low}"
-LOAD="${NANO_LOAD:-ram}"
+LOAD="${NANO_LOAD:-mmap}"
 UBATCH="${NANO_UBATCH:-2048}"
 CPU_FFN="${NANO_CPU_FFN:-0}"
-MOE_CACHE="${NANO_MOE_CACHE:-256}"
+MOE_CACHE="${NANO_MOE_CACHE:-}"
+FAST="${NANO_FAST:-0}"
 MOE_CPU_SHARE="${NANO_MOE_CPU_SHARE:-0.8}"
 EXTRA="${NANO_EXTRA:-}"
 
@@ -36,28 +37,33 @@ ${B}Commands:${N}
   help       Show this help
 
 ${B}Options for start / restart:${N}
-  --ram             Load the weights into pinned RAM (default). Needed by the expert cache
-                    for its full speed; the model then shows as "used" in free -h.
-  --mmap            Memory-map the model file instead: faster start, the weights show as
-                    "buff/cache" in free -h. Slower prompts.
-  --moe-cache MIB   GPU cache for the most used experts (default $MOE_CACHE; 512 is a bit
-                    faster if VRAM allows, 0 disables it). Measured 40 -> 51.5 tok/s.
+  --fast            Fastest setup: --ram plus a 256 MiB GPU expert cache, one thread per
+                    performance core. ~51 tok/s instead of ~40, ~870 tok/s prompts instead
+                    of ~710. Costs: ~70 s start, ~50 GB RAM shown as "used", 9.3 of 10 GB VRAM
+                    (close GPU apps first), answers equivalent but not bit-identical.
+  --ram             Load the weights into pinned RAM instead of memory-mapping the file:
+                    ~25% faster prompts, ~70 s start, the model shows as "used" in free -h.
+  --mmap            Memory-map the model file (default): fast start, the weights show as
+                    "buff/cache" in free -h and Linux can reclaim them.
+  --moe-cache MIB   GPU cache for the most used experts (default 0, 256 with --fast; 512 is
+                    ~2% faster than 256 if ~250 MB more VRAM is free). Best with --ram.
   --long            262k-token context on a 10 GB GPU: dense layers move to the CPU and
                     smaller batches are used. Slower (about -40% prompt, -15% generation).
   --ctx N           Total context in tokens, shared by all slots (default $CTX)
   --slots N         Parallel conversations (default $SLOTS)
-  --threads N       CPU threads (default: one per performance core, pinned, else 8)
+  --threads N       CPU threads (default: the performance cores, pinned, else 8)
   --no-pin          Do not pin threads to the performance cores (Intel hybrid CPUs)
   --effort LEVEL    Default reasoning effort: low, high or max (default $EFFORT)
   --port N          API port (default $PORT)
   -- ARGS...        Pass the rest straight to llama-server
 
 ${B}Environment / mistral.env:${N}
-  NANO_LOAD=mmap|ram  NANO_PIN=auto|off  NANO_CTX  NANO_SLOTS  NANO_THREADS  NANO_EFFORT  NANO_PORT
+  NANO_FAST=0|1  NANO_LOAD=mmap|ram  NANO_PIN=auto|off  NANO_CTX  NANO_SLOTS  NANO_THREADS  NANO_EFFORT  NANO_PORT
   NANO_MOE_CACHE  NANO_MOE_CPU_SHARE  NANO_UBATCH  NANO_CPU_FFN  NANO_EXTRA ("extra llama-server args")
 
 ${B}Examples:${N}
-  ./nano.sh start --ram
+  ./nano.sh start --fast
+  ./nano.sh start --fast --moe-cache 512
   ./nano.sh restart --long --effort high
   ./nano.sh start -- --verbose
 EOF
@@ -66,6 +72,7 @@ EOF
 parse_opts() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      --fast) FAST=1 ;;
       --ram) LOAD=ram ;;
       --mmap) LOAD=mmap ;;
       --long) CTX=262144; UBATCH=1024; CPU_FFN=99; MOE_CACHE=0 ;;
@@ -82,16 +89,20 @@ parse_opts() {
     esac
     shift
   done
+  if [[ $FAST == 1 ]]; then LOAD=ram; MOE_CACHE="${MOE_CACHE:-256}"; fi
+  MOE_CACHE="${MOE_CACHE:-0}"
+  [[ $MOE_CACHE =~ ^[0-9]+$ ]] || die "--moe-cache needs a size in MiB"
   [[ $EFFORT =~ ^(low|high|max)$ ]] || die "--effort must be low, high or max"
   [[ $LOAD =~ ^(mmap|ram)$ ]] || die "NANO_LOAD must be mmap or ram"
 }
 
 # Intel hybrid CPUs (12th gen and later) list their performance cores in
-# /sys/devices/cpu_core/cpus, e.g. "0-15". Pinning llama.cpp to one hardware thread per
-# performance core measured fastest on an i7-14700K: the slower efficiency cores otherwise
-# hold every token back. Prints e.g. "0,2,4,6,8,10,12,14".
+# /sys/devices/cpu_core/cpus, e.g. "0-15". Pinning llama.cpp to them stops the slower
+# efficiency cores from holding every token back (i7-14700K: +7%). Without the expert cache,
+# all their hardware threads are fastest ("0-15"); with it, one per core ("0,2,4,...,14").
 pcore_list() {
   [[ $PIN == auto && -r /sys/devices/cpu_core/cpus ]] || return 0
+  if [[ $1 == all ]]; then cat /sys/devices/cpu_core/cpus; return 0; fi
   local cpu first seen=" " out=()
   for cpu in $(cpus_expand "$(cat /sys/devices/cpu_core/cpus)"); do
     first=$(cut -d, -f1 <"/sys/devices/system/cpu/cpu$cpu/topology/thread_siblings_list" | cut -d- -f1)
@@ -133,7 +144,8 @@ start() {
   local load_args=()
   [[ $LOAD == ram ]] && load_args=(-lm none)
   local cpu_args=() pcores count mask
-  if pcores="$(pcore_list)" && [[ -n $pcores ]]; then
+  local per_core=all; (( MOE_CACHE > 0 )) && per_core=one
+  if pcores="$(pcore_list $per_core)" && [[ -n $pcores ]]; then
     read -r count mask < <(cpus_count_mask "$pcores")
     THREADS="${THREADS:-$count}"
     cpu_args=(-C "$mask" --cpu-strict 1)

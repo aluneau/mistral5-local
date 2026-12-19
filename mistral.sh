@@ -20,7 +20,7 @@ ${B}Commands:${N}
   help       Show this help
 
 ${B}Options for up / restart${N} are passed to the model server, for example:
-  ./mistral.sh up --moe-cache 512   bigger GPU expert cache (if VRAM allows)
+  ./mistral.sh up --fast            fastest setup (~51 tok/s, more RAM and VRAM)
   ./mistral.sh up --long       262k-token context
 
 Each part also has its own script: ./nano.sh help, ./webui.sh help, ./setup.sh --help
