@@ -69,7 +69,7 @@ N-gram speculation only finds drafts when the output repeats earlier text (code 
 - **Experts on the GPU** (`-ncmoe`): each layer's experts weigh ~1.3 GB, and the GPU is already full at 131k context. This only helps on GPUs with more VRAM.
 - **Fewer active experts, a smaller quant, or lower reasoning effort:** each would be faster but would reduce answer quality.
 
-## Result
+## Round 1 result
 
 `nano.sh` now pins its threads to the performance cores automatically on Intel hybrid CPUs, using `/sys/devices/cpu_core/cpus`, with one thread per hardware thread. It went from **37.9 to 40.4 tok/s (+7%)** with no settings to change. Use `--no-pin` or `NANO_PIN=off` to disable it, and `--threads N` to override the count. On other CPUs, the behavior stays as before (8 threads, not pinned).
 
@@ -80,3 +80,38 @@ To reproduce:
 python3 tools/bench_chat.py --label mine   # generation on realistic chat
 ./nano.sh bench                            # prompt reading + generation on a fixed 3k prompt
 ```
+
+## Round 2: GPU expert cache (+27% more)
+
+All runs at **131072 context**. A [research pass](https://github.com/ggml-org/llama.cpp/blob/b13494/docs/moe-cache.md) found llama.cpp's MoE expert cache (PR [#29887](https://github.com/ggml-org/llama.cpp/pull/29887)), which is in b13494. It keeps the most used experts in VRAM, and during generation it also reuses the compute buffer that the 2048-token prompt batch needs.
+
+| Configuration (changes from the line above it) | Generation | Prompt | VRAM |
+|---|---|---|---|
+| round 1 best (`-ot exps=CPU -t 16 -C 0xffff --cpu-strict 1`) | 40.2 tok/s | 716 tok/s | 8.98 GB |
+| `-cmoe -lm none` (pinned RAM), no cache | 40.6 | 896 | 9.04 GB |
+| `--moe-cache-fit` (it lowers `-ub` to 1024), CPU share 0 | 30.8 | 651 | |
+| same, CPU share 0.5 / 0.7 / **0.8** / 0.9 / 1.0 | 41.3 / 47.3 / **48.9** / 47.5 / 38.9 | ~655 | |
+| `--moe-cache-mib 256 --moe-cache-cpu-share 0.8`, `-ub 2048`, 16 threads | 50.0 | 878 | 9.31 GB |
+| same, 8 threads (one per performance core, `-C 0x5555`) | 51.5 | 872 | 9.31 GB |
+| same, cache 512 MiB | **52.1** | 880 | 9.56 GB |
+| `--no-host` (CPU-repacked MXFP4 experts), no cache | 40.3 | 152 | |
+
+- **CPU share:** the fraction of cache misses the CPU computes from RAM instead of uploading the expert over PCIe. PCIe 4.0 (~25 GB/s) is slower than the CPU reading RAM, so 0.8 is best. The hit rate is ~53%.
+- **Explicit `--moe-cache-mib` beats `--moe-cache-fit`:** fit lowers the prompt batch to 1024, which costs ~25% prompt speed.
+- **`--no-host`:** it repacks the experts, but generation doesn't improve and prompt reading collapses.
+- **Quality check** (temperature 0, a reasoning prompt): without the cache, the output is byte-identical to round 1. With the cache, the wording diverges after ~20 tokens because cached experts run on the GPU and rounding differs. The final answers and their structure are the same and correct.
+
+**New default in `nano.sh`:** `-cmoe -lm none --moe-cache-mib 256 --moe-cache-cpu-share 0.8 -t 8` pinned one per performance core, measured **51.1 tok/s and 870 tok/s prompt** at 131k context. Use `--moe-cache 512` for 52 tok/s if ~250 MB more VRAM is free.
+
+### Code review of the nemochonk path in llama.cpp
+
+- **The CPU expert path is already close to the RAM limit.** Routing, the latent projections and the shared expert run on the GPU, and CUDA graphs are active.
+- **Sparse attention is not used yet.** The model's top-2048 sparse attention runs as dense attention with a mask, which costs speed in long conversations. Open PR [#35176](https://github.com/ggml-org/llama.cpp/pull/35176) fixes it, but it hits a wrong-output bug on RTX 30-series GPUs ([#35232](https://github.com/ggml-org/llama.cpp/issues/35232)) during prompt reading.
+- **Nothing merged after b13494 speeds up this setup**, except an MTP improvement, and MTP is slower here.
+
+### Alternatives considered
+
+- **vLLM** streams weights over PCIe with this much offload: under 1 tok/s.
+- **exllamav3** needs the whole model in VRAM, ≥24 GB.
+- **ik_llama.cpp** and **KTransformers** don't support this architecture.
+- **Ollama** and **LM Studio** wrap llama.cpp.

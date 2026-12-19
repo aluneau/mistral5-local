@@ -13,9 +13,11 @@ SLOTS="${NANO_SLOTS:-2}"
 THREADS="${NANO_THREADS:-}"
 PIN="${NANO_PIN:-auto}"
 EFFORT="${NANO_EFFORT:-low}"
-LOAD="${NANO_LOAD:-mmap}"
+LOAD="${NANO_LOAD:-ram}"
 UBATCH="${NANO_UBATCH:-2048}"
 CPU_FFN="${NANO_CPU_FFN:-0}"
+MOE_CACHE="${NANO_MOE_CACHE:-256}"
+MOE_CPU_SHARE="${NANO_MOE_CPU_SHARE:-0.8}"
 EXTRA="${NANO_EXTRA:-}"
 
 usage() {
@@ -34,15 +36,17 @@ ${B}Commands:${N}
   help       Show this help
 
 ${B}Options for start / restart:${N}
-  --ram             Copy the weights into RAM instead of memory-mapping the file.
-                    Measured +25% prompt speed (generation unchanged); slower start (~2 min).
-  --mmap            Memory-map the model file (default). The weights then show as
-                    "buff/cache" in free -h, not "used": that is normal.
+  --ram             Load the weights into pinned RAM (default). Needed by the expert cache
+                    for its full speed; the model then shows as "used" in free -h.
+  --mmap            Memory-map the model file instead: faster start, the weights show as
+                    "buff/cache" in free -h. Slower prompts.
+  --moe-cache MIB   GPU cache for the most used experts (default $MOE_CACHE; 512 is a bit
+                    faster if VRAM allows, 0 disables it). Measured 40 -> 51.5 tok/s.
   --long            262k-token context on a 10 GB GPU: dense layers move to the CPU and
                     smaller batches are used. Slower (about -40% prompt, -15% generation).
   --ctx N           Total context in tokens, shared by all slots (default $CTX)
   --slots N         Parallel conversations (default $SLOTS)
-  --threads N       CPU threads (default: all performance-core threads, else 8)
+  --threads N       CPU threads (default: one per performance core, pinned, else 8)
   --no-pin          Do not pin threads to the performance cores (Intel hybrid CPUs)
   --effort LEVEL    Default reasoning effort: low, high or max (default $EFFORT)
   --port N          API port (default $PORT)
@@ -50,7 +54,7 @@ ${B}Options for start / restart:${N}
 
 ${B}Environment / mistral.env:${N}
   NANO_LOAD=mmap|ram  NANO_PIN=auto|off  NANO_CTX  NANO_SLOTS  NANO_THREADS  NANO_EFFORT  NANO_PORT
-  NANO_UBATCH  NANO_CPU_FFN  NANO_EXTRA ("extra llama-server args")
+  NANO_MOE_CACHE  NANO_MOE_CPU_SHARE  NANO_UBATCH  NANO_CPU_FFN  NANO_EXTRA ("extra llama-server args")
 
 ${B}Examples:${N}
   ./nano.sh start --ram
@@ -64,7 +68,8 @@ parse_opts() {
     case "$1" in
       --ram) LOAD=ram ;;
       --mmap) LOAD=mmap ;;
-      --long) CTX=262144; UBATCH=1024; CPU_FFN=99 ;;
+      --long) CTX=262144; UBATCH=1024; CPU_FFN=99; MOE_CACHE=0 ;;
+      --moe-cache) MOE_CACHE="${2:?--moe-cache needs a size in MiB}"; shift ;;
       --ctx) CTX="${2:?--ctx needs a number}"; shift ;;
       --slots) SLOTS="${2:?--slots needs a number}"; shift ;;
       --effort) EFFORT="${2:?--effort needs low, high or max}"; shift ;;
@@ -81,10 +86,26 @@ parse_opts() {
   [[ $LOAD =~ ^(mmap|ram)$ ]] || die "NANO_LOAD must be mmap or ram"
 }
 
-# Intel hybrid CPUs (12th gen and later) list their performance cores here, e.g. "0-15".
-# Pinning llama.cpp to them, one thread per hardware thread, measured +7% generation speed
-# on an i7-14700K (the slower efficiency cores otherwise hold every token back).
-pcore_list() { [[ $PIN == auto && -r /sys/devices/cpu_core/cpus ]] && cat /sys/devices/cpu_core/cpus; }
+# Intel hybrid CPUs (12th gen and later) list their performance cores in
+# /sys/devices/cpu_core/cpus, e.g. "0-15". Pinning llama.cpp to one hardware thread per
+# performance core measured fastest on an i7-14700K: the slower efficiency cores otherwise
+# hold every token back. Prints e.g. "0,2,4,6,8,10,12,14".
+pcore_list() {
+  [[ $PIN == auto && -r /sys/devices/cpu_core/cpus ]] || return 0
+  local cpu first seen=" " out=()
+  for cpu in $(cpus_expand "$(cat /sys/devices/cpu_core/cpus)"); do
+    first=$(cut -d, -f1 <"/sys/devices/system/cpu/cpu$cpu/topology/thread_siblings_list" | cut -d- -f1)
+    [[ $seen == *" $first "* ]] && continue
+    seen+="$first "; out+=("$first")
+  done
+  (IFS=,; echo "${out[*]}")
+}
+# "0-3,8" -> "0 1 2 3 8"
+cpus_expand() {
+  local part parts i
+  IFS=, read -ra parts <<<"$1"
+  for part in "${parts[@]}"; do for ((i = ${part%-*}; i <= ${part#*-}; i++)); do echo "$i"; done; done
+}
 # "0-7,16-23" -> number of CPUs and hex mask
 cpus_count_mask() {
   local count=0 mask=0 part lo hi i parts
@@ -110,7 +131,7 @@ start() {
   export LD_LIBRARY_PATH="$bin${cudart:+:$cudart}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
   local load_args=()
-  [[ $LOAD == ram ]] && load_args=(--load-mode none)
+  [[ $LOAD == ram ]] && load_args=(-lm none)
   local cpu_args=() pcores count mask
   if pcores="$(pcore_list)" && [[ -n $pcores ]]; then
     read -r count mask < <(cpus_count_mask "$pcores")
@@ -118,27 +139,31 @@ start() {
     cpu_args=(-C "$mask" --cpu-strict 1)
   fi
   THREADS="${THREADS:-8}"
+  # -cmoe: the routed experts (most of the 53 GB) stay in RAM, everything else goes to the GPU.
+  # The MoE cache keeps the most used experts in VRAM (and reuses the prompt compute buffer
+  # while generating); 80% of the cache misses are computed by the CPU instead of uploaded.
+  local moe_args=(-cmoe)
+  (( MOE_CACHE > 0 )) && moe_args+=(--moe-cache-mib "$MOE_CACHE" --moe-cache-cpu-share "$MOE_CPU_SHARE")
   local ffn_args=()
   [[ $CPU_FFN != 0 ]] && ffn_args=(-ncffn "$CPU_FFN")
 
-  # -ot exps=CPU: the routed experts (most of the 53 GB) stay in RAM, everything else goes to the GPU.
   # -ub 2048: ~2.5x faster prompt reading than the default.
   # shellcheck disable=SC2086 # EXTRA is split on purpose
   nohup "$bin/llama-server" -m "$MODEL_FILE" --alias "$MODEL_ALIAS" \
-    -ngl 99 -ot exps=CPU -fa on "${ffn_args[@]}" "${load_args[@]}" \
+    -ngl 99 "${moe_args[@]}" -fa on "${ffn_args[@]}" "${load_args[@]}" \
     -c "$CTX" -np "$SLOTS" -t "$THREADS" "${cpu_args[@]}" -b 2048 -ub "$UBATCH" --kv-unified \
     --jinja --chat-template-file "$ROOT/config/chat-template.jinja" \
     --chat-template-kwargs "{\"reasoning_effort\":\"$EFFORT\"}" \
     --temp 1.0 --top-p 1.0 --min-p 0.005 \
     --host 127.0.0.1 --port "$PORT" $EXTRA >"$LOG" 2>&1 &
   echo $! >"$PIDFILE"
-  echo "${D}load=$LOAD ctx=$CTX slots=$SLOTS effort=$EFFORT threads=$THREADS${pcores:+ pinned to CPUs $pcores}${N}"
+  echo "${D}load=$LOAD ctx=$CTX slots=$SLOTS effort=$EFFORT threads=$THREADS moe_cache=${MOE_CACHE}MiB${pcores:+ pinned to CPUs $pcores}${N}"
   echo -n "loading model (pid $!)"
   for _ in $(seq 1 900); do
     if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null; then echo " ${G}ready${N}: http://127.0.0.1:$PORT/v1"; return 0; fi
     if ! running; then
       echo " ${R}FAILED${N}, last log lines:"; tail -15 "$LOG"; rm -f "$PIDFILE"
-      grep -q "out of memory" "$LOG" && echo "${Y}hint:${N} not enough GPU memory: try a smaller --ctx, or --long"
+      grep -q "out of memory" "$LOG" && echo "${Y}hint:${N} not enough GPU memory: close GPU apps, or try --moe-cache 0 or a smaller --ctx"
       return 1
     fi
     echo -n .; sleep 1

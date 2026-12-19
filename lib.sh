@@ -13,6 +13,8 @@ MODEL_NAME="NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE"
 MODEL_DIR="$ROOT/models/nemochonk-nano"
 MODEL_FILE="$MODEL_DIR/$MODEL_NAME/$MODEL_NAME-00001-of-00002.gguf"
 MODEL_ALIAS="mistral-5-nano"
+# Layers that have routed experts (ffn_up_exps / ffn_down_exps), used by nano.sh --gpu-experts.
+MODEL_MOE_LAYERS="3 4 5 7 8 9 10 12 13 14 15 17 18 19 20 22 23 24 25 27 28 29 30 32 33 34 36 37"
 
 RUN_DIR="$ROOT/run"
 DATA_DIR="$ROOT/data"
