@@ -1,0 +1,13 @@
+# Downloads (setup.sh)
+/llama.cpp/
+/models/
+
+# Runtime state and your data
+/run/
+/data/
+
+# Local settings and secrets
+/mistral.env
+/config/searxng/.secret
+
+__pycache__/

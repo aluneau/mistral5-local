@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview, MXFP4 GGUF) served by llama.cpp.
+# OpenAI-compatible API on http://127.0.0.1:8080/v1. Run ./nano.sh help for the options.
+set -euo pipefail
+source "$(dirname "$0")/lib.sh"
+
+PIDFILE="$RUN_DIR/nano.pid"; LOG="$RUN_DIR/nano.log"
+
+# Defaults: environment / mistral.env first, then command-line options override them.
+PORT="${NANO_PORT:-8080}"
+CTX="${NANO_CTX:-131072}"
+SLOTS="${NANO_SLOTS:-2}"
+THREADS="${NANO_THREADS:-8}"
+EFFORT="${NANO_EFFORT:-low}"
+LOAD="${NANO_LOAD:-mmap}"
+UBATCH="${NANO_UBATCH:-2048}"
+CPU_FFN="${NANO_CPU_FFN:-0}"
+EXTRA="${NANO_EXTRA:-}"
+
+usage() {
+  cat <<EOF
+${B}nano.sh${N} - run the Mistral 5 Nano model server (llama.cpp, OpenAI-compatible API)
+
+${B}Usage:${N} ./nano.sh <command> [options]
+
+${B}Commands:${N}
+  start      Load the model and serve it on http://127.0.0.1:$PORT/v1
+  stop       Stop the server
+  restart    Stop, then start (takes the same options as start)
+  status     Is it running? Health, GPU memory, model RAM residency
+  logs       Follow the server log (run/nano.log)
+  bench      Measure prompt and generation speed (server must be running)
+  help       Show this help
+
+${B}Options for start / restart:${N}
+  --ram             Copy the weights into RAM instead of memory-mapping the file.
+                    Measured +25% prompt speed, +4% generation; slower start (~2 min).
+  --mmap            Memory-map the model file (default). The weights then show as
+                    "buff/cache" in free -h, not "used": that is normal.
+  --long            262k-token context on a 10 GB GPU: dense layers move to the CPU and
+                    smaller batches are used. Slower (about -40% prompt, -15% generation).
+  --ctx N           Total context in tokens, shared by all slots (default $CTX)
+  --slots N         Parallel conversations (default $SLOTS)
+  --effort LEVEL    Default reasoning effort: low, high or max (default $EFFORT)
+  --port N          API port (default $PORT)
+  -- ARGS...        Pass the rest straight to llama-server
+
+${B}Environment / mistral.env:${N}
+  NANO_LOAD=mmap|ram  NANO_CTX  NANO_SLOTS  NANO_THREADS  NANO_EFFORT  NANO_PORT
+  NANO_UBATCH  NANO_CPU_FFN  NANO_EXTRA ("extra llama-server args")
+
+${B}Examples:${N}
+  ./nano.sh start --ram
+  ./nano.sh restart --long --effort high
+  ./nano.sh start -- --verbose
+EOF
+}
+
+parse_opts() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --ram) LOAD=ram ;;
+      --mmap) LOAD=mmap ;;
+      --long) CTX=262144; UBATCH=1024; CPU_FFN=99 ;;
+      --ctx) CTX="${2:?--ctx needs a number}"; shift ;;
+      --slots) SLOTS="${2:?--slots needs a number}"; shift ;;
+      --effort) EFFORT="${2:?--effort needs low, high or max}"; shift ;;
+      --port) PORT="${2:?--port needs a number}"; shift ;;
+      --) shift; EXTRA="$EXTRA $*"; break ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option '$1' (see ./nano.sh help)" ;;
+    esac
+    shift
+  done
+  [[ $EFFORT =~ ^(low|high|max)$ ]] || die "--effort must be low, high or max"
+  [[ $LOAD =~ ^(mmap|ram)$ ]] || die "NANO_LOAD must be mmap or ram"
+}
+
+running() { [[ -f $PIDFILE ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }
+
+start() {
+  parse_opts "$@"
+  if running; then echo "nano already running (pid $(cat "$PIDFILE")); use restart to change options"; return 0; fi
+  local bin; bin="$(llama_bin)"
+  [[ -x $bin/llama-server ]] || die "llama.cpp not found in $bin: run ./setup.sh first"
+  [[ -f $MODEL_FILE ]] || die "model not found ($MODEL_FILE): run ./setup.sh first"
+  mkdir -p "$RUN_DIR"
+
+  local cudart; cudart="$(llama_cudart)"
+  export LD_LIBRARY_PATH="$bin${cudart:+:$cudart}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+  local load_args=()
+  [[ $LOAD == ram ]] && load_args=(--load-mode none)
+  local ffn_args=()
+  [[ $CPU_FFN != 0 ]] && ffn_args=(-ncffn "$CPU_FFN")
+
+  # -ot exps=CPU: the routed experts (most of the 53 GB) stay in RAM, everything else goes to the GPU.
+  # -ub 2048: ~2.5x faster prompt reading than the default; -t 8 is best for generation.
+  # shellcheck disable=SC2086 # EXTRA is split on purpose
+  nohup "$bin/llama-server" -m "$MODEL_FILE" --alias "$MODEL_ALIAS" \
+    -ngl 99 -ot exps=CPU -fa on "${ffn_args[@]}" "${load_args[@]}" \
+    -c "$CTX" -np "$SLOTS" -t "$THREADS" -b 2048 -ub "$UBATCH" --kv-unified \
+    --jinja --chat-template-file "$ROOT/config/chat-template.jinja" \
+    --chat-template-kwargs "{\"reasoning_effort\":\"$EFFORT\"}" \
+    --temp 1.0 --top-p 1.0 --min-p 0.005 \
+    --host 127.0.0.1 --port "$PORT" $EXTRA >"$LOG" 2>&1 &
+  echo $! >"$PIDFILE"
+  echo "${D}load=$LOAD ctx=$CTX slots=$SLOTS effort=$EFFORT ubatch=$UBATCH${N}"
+  echo -n "loading model (pid $!)"
+  for _ in $(seq 1 900); do
+    if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null; then echo " ${G}ready${N}: http://127.0.0.1:$PORT/v1"; return 0; fi
+    if ! running; then
+      echo " ${R}FAILED${N}, last log lines:"; tail -15 "$LOG"; rm -f "$PIDFILE"
+      grep -q "out of memory" "$LOG" && echo "${Y}hint:${N} not enough GPU memory: try a smaller --ctx, or --long"
+      return 1
+    fi
+    echo -n .; sleep 1
+  done
+  echo " timed out; see $LOG"; return 1
+}
+
+stop() {
+  if ! running; then echo "nano not running"; rm -f "$PIDFILE"; return 0; fi
+  local pid; pid="$(cat "$PIDFILE")"
+  kill "$pid"
+  for _ in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+  kill -0 "$pid" 2>/dev/null && kill -9 "$pid"
+  rm -f "$PIDFILE"; echo "nano stopped"
+}
+
+status() {
+  if ! running; then echo "nano not running"; return 1; fi
+  local pid; pid="$(cat "$PIDFILE")"
+  echo "nano ${G}running${N} (pid $pid) on http://127.0.0.1:$PORT/v1"
+  echo "health: $(curl -s "http://127.0.0.1:$PORT/health")"
+  nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader 2>/dev/null | sed 's/^/GPU:    /'
+  # RssFile = memory-mapped model pages in RAM, RssAnon = memory llama.cpp allocated itself.
+  awk '/RssAnon|RssFile/ {printf "RAM:    %s %.1f GiB\n", $1, $2/1048576}' "/proc/$pid/status"
+}
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  start) start "$@" ;;
+  stop) stop ;;
+  restart) stop; start "$@" ;;
+  status) status ;;
+  logs) tail -f "$LOG" ;;
+  bench) python3 -I "$ROOT/tools/bench.py" --port "$PORT" "$@" ;;
+  help|-h|--help) usage ;;
+  *) echo "${R}unknown command '$cmd'${N}"; echo; usage; exit 2 ;;
+esac
