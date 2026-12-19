@@ -66,6 +66,7 @@ Model server options (`./nano.sh start ...`, also accepted by `./mistral.sh up .
 | `--long` | 262k-token context on a 10 GB GPU (experimental, see below). |
 | `--ctx N` | Total context in tokens, shared by all slots (default 131072). |
 | `--slots N` | Parallel conversations (default 2). |
+| `--threads N` / `--no-pin` | CPU threads; disable pinning to performance cores. |
 | `--effort low\|high\|max` | Default reasoning effort (default `low`). |
 | `--port N` | API port (default 8080). |
 | `-- ARGS` | Pass the rest to `llama-server`. |
@@ -86,15 +87,16 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 
 ## Benchmarks
 
-Measured with `./nano.sh bench`: a 3,135-token prompt, 512 generated tokens, median of 3 runs. Hardware: i7-14700K, 94 GiB DDR5, RTX 3080 10 GB.
+Measured on an i7-14700K, 94 GiB DDR5-5600 and an RTX 3080 10 GB. Generation was measured on realistic chat requests with reasoning (`tools/bench_chat.py`), and prompt reading on a 3k-token prompt (`./nano.sh bench`).
 
-| Configuration | Prompt reading | Generation |
+| Configuration | Generation | Prompt reading |
 |---|---|---|
-| default (mmap, 131k context) | 723 tok/s | 35.2 tok/s |
-| `--ram` (131k context) | **900 tok/s** | **36.6 tok/s** |
-| `--long` (262k context, mmap) | 506 tok/s | 31.2 tok/s |
+| old default (8 threads) | 37.9 tok/s | 723 tok/s |
+| **default now** (threads pinned to performance cores) | **40.4 tok/s** | 706 tok/s |
+| `--ram` | 40.4 tok/s | ~900 tok/s |
+| `--long` (262k context) | ~31 tok/s | 506 tok/s |
 
-Generation is limited by RAM bandwidth, because the experts are read from RAM for every token.
+On Intel hybrid CPUs (12th gen and later), `nano.sh` pins its threads to the performance cores automatically. That alone gives +7% generation speed. Generation is limited by RAM bandwidth, because the experts are read from RAM for every token. For the same reason, speculative decoding (MTP or n-gram) makes it slower here. See [BENCHMARKS.md](BENCHMARKS.md) for every configuration tested and why.
 
 ## Context length
 
@@ -130,7 +132,8 @@ By default the UI only listens on `127.0.0.1`. To reach it from your phone or an
 | `config/chat-template.mistral-original.jinja` | The original template, for reference |
 | `config/webui-model.py` | Open WebUI model preset |
 | `config/searxng/settings.yml` | SearXNG settings (JSON output for Open WebUI) |
-| `tools/bench.py` | Speed benchmark |
+| `tools/bench.py`, `tools/bench_chat.py` | Speed benchmarks (fixed prompt / realistic chat) |
+| `BENCHMARKS.md` | Tuning results |
 
 Downloaded or generated and not in git: `llama.cpp/`, `models/`, `data/`, `run/`, `mistral.env`, `config/searxng/.secret`.
 

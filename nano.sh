@@ -10,7 +10,8 @@ PIDFILE="$RUN_DIR/nano.pid"; LOG="$RUN_DIR/nano.log"
 PORT="${NANO_PORT:-8080}"
 CTX="${NANO_CTX:-131072}"
 SLOTS="${NANO_SLOTS:-2}"
-THREADS="${NANO_THREADS:-8}"
+THREADS="${NANO_THREADS:-}"
+PIN="${NANO_PIN:-auto}"
 EFFORT="${NANO_EFFORT:-low}"
 LOAD="${NANO_LOAD:-mmap}"
 UBATCH="${NANO_UBATCH:-2048}"
@@ -34,19 +35,21 @@ ${B}Commands:${N}
 
 ${B}Options for start / restart:${N}
   --ram             Copy the weights into RAM instead of memory-mapping the file.
-                    Measured +25% prompt speed, +4% generation; slower start (~2 min).
+                    Measured +25% prompt speed (generation unchanged); slower start (~2 min).
   --mmap            Memory-map the model file (default). The weights then show as
                     "buff/cache" in free -h, not "used": that is normal.
   --long            262k-token context on a 10 GB GPU: dense layers move to the CPU and
                     smaller batches are used. Slower (about -40% prompt, -15% generation).
   --ctx N           Total context in tokens, shared by all slots (default $CTX)
   --slots N         Parallel conversations (default $SLOTS)
+  --threads N       CPU threads (default: all performance-core threads, else 8)
+  --no-pin          Do not pin threads to the performance cores (Intel hybrid CPUs)
   --effort LEVEL    Default reasoning effort: low, high or max (default $EFFORT)
   --port N          API port (default $PORT)
   -- ARGS...        Pass the rest straight to llama-server
 
 ${B}Environment / mistral.env:${N}
-  NANO_LOAD=mmap|ram  NANO_CTX  NANO_SLOTS  NANO_THREADS  NANO_EFFORT  NANO_PORT
+  NANO_LOAD=mmap|ram  NANO_PIN=auto|off  NANO_CTX  NANO_SLOTS  NANO_THREADS  NANO_EFFORT  NANO_PORT
   NANO_UBATCH  NANO_CPU_FFN  NANO_EXTRA ("extra llama-server args")
 
 ${B}Examples:${N}
@@ -66,6 +69,8 @@ parse_opts() {
       --slots) SLOTS="${2:?--slots needs a number}"; shift ;;
       --effort) EFFORT="${2:?--effort needs low, high or max}"; shift ;;
       --port) PORT="${2:?--port needs a number}"; shift ;;
+      --threads) THREADS="${2:?--threads needs a number}"; shift ;;
+      --no-pin) PIN=off ;;
       --) shift; EXTRA="$EXTRA $*"; break ;;
       -h|--help) usage; exit 0 ;;
       *) die "unknown option '$1' (see ./nano.sh help)" ;;
@@ -74,6 +79,21 @@ parse_opts() {
   done
   [[ $EFFORT =~ ^(low|high|max)$ ]] || die "--effort must be low, high or max"
   [[ $LOAD =~ ^(mmap|ram)$ ]] || die "NANO_LOAD must be mmap or ram"
+}
+
+# Intel hybrid CPUs (12th gen and later) list their performance cores here, e.g. "0-15".
+# Pinning llama.cpp to them, one thread per hardware thread, measured +7% generation speed
+# on an i7-14700K (the slower efficiency cores otherwise hold every token back).
+pcore_list() { [[ $PIN == auto && -r /sys/devices/cpu_core/cpus ]] && cat /sys/devices/cpu_core/cpus; }
+# "0-7,16-23" -> number of CPUs and hex mask
+cpus_count_mask() {
+  local count=0 mask=0 part lo hi i parts
+  IFS=, read -ra parts <<<"$1"
+  for part in "${parts[@]}"; do
+    lo=${part%-*}; hi=${part#*-}
+    for ((i = lo; i <= hi; i++)); do count=$((count + 1)); mask=$((mask | 1 << i)); done
+  done
+  printf '%d 0x%x\n' "$count" "$mask"
 }
 
 running() { [[ -f $PIDFILE ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }
@@ -91,21 +111,28 @@ start() {
 
   local load_args=()
   [[ $LOAD == ram ]] && load_args=(--load-mode none)
+  local cpu_args=() pcores count mask
+  if pcores="$(pcore_list)" && [[ -n $pcores ]]; then
+    read -r count mask < <(cpus_count_mask "$pcores")
+    THREADS="${THREADS:-$count}"
+    cpu_args=(-C "$mask" --cpu-strict 1)
+  fi
+  THREADS="${THREADS:-8}"
   local ffn_args=()
   [[ $CPU_FFN != 0 ]] && ffn_args=(-ncffn "$CPU_FFN")
 
   # -ot exps=CPU: the routed experts (most of the 53 GB) stay in RAM, everything else goes to the GPU.
-  # -ub 2048: ~2.5x faster prompt reading than the default; -t 8 is best for generation.
+  # -ub 2048: ~2.5x faster prompt reading than the default.
   # shellcheck disable=SC2086 # EXTRA is split on purpose
   nohup "$bin/llama-server" -m "$MODEL_FILE" --alias "$MODEL_ALIAS" \
     -ngl 99 -ot exps=CPU -fa on "${ffn_args[@]}" "${load_args[@]}" \
-    -c "$CTX" -np "$SLOTS" -t "$THREADS" -b 2048 -ub "$UBATCH" --kv-unified \
+    -c "$CTX" -np "$SLOTS" -t "$THREADS" "${cpu_args[@]}" -b 2048 -ub "$UBATCH" --kv-unified \
     --jinja --chat-template-file "$ROOT/config/chat-template.jinja" \
     --chat-template-kwargs "{\"reasoning_effort\":\"$EFFORT\"}" \
     --temp 1.0 --top-p 1.0 --min-p 0.005 \
     --host 127.0.0.1 --port "$PORT" $EXTRA >"$LOG" 2>&1 &
   echo $! >"$PIDFILE"
-  echo "${D}load=$LOAD ctx=$CTX slots=$SLOTS effort=$EFFORT ubatch=$UBATCH${N}"
+  echo "${D}load=$LOAD ctx=$CTX slots=$SLOTS effort=$EFFORT threads=$THREADS${pcores:+ pinned to CPUs $pcores}${N}"
   echo -n "loading model (pid $!)"
   for _ in $(seq 1 900); do
     if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null; then echo " ${G}ready${N}: http://127.0.0.1:$PORT/v1"; return 0; fi
