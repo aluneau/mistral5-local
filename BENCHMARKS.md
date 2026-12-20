@@ -12,15 +12,37 @@ Tuning of `nano.sh` for **generation speed (output tokens/s)**. The model and it
 | llama.cpp | b13494, CUDA 13.5 build |
 | Model | NemoChonk-Nano-95B-A7B-Preview, MXFP4_MOE (AtomicChat GGUF) |
 
-Common settings: `-ngl 99 -ot exps=CPU -fa on -b 2048 -ub 2048 --kv-unified -np 2`, temperature 1.0, top-p 1.0, min-p 0.005.
+Common settings: `-ngl 99 -ot exps=CPU -fa on -b 2048 -ub 2048 --kv-unified -np 2`, temperature 1.0, top-p 1.0, min-p 0.005. Everything except the routed experts (attention, state-space layers, shared expert, KV cache) is on the GPU; the routed experts, most of the ~53 GB, stay in RAM.
 
 ## Method
 
-`tools/bench_chat.py` sends 4 realistic chat requests (Python code, a French explanation, a reasoning puzzle, a technical comparison) with `reasoning_effort: high`. Each request generates up to 600 tokens, reasoning included, with the server's normal sampling. The value reported is the median generation speed of the 4 requests. Each configuration was run on a fresh server start.
+Two scripts in `tools/` talk to the running `llama-server` over HTTP and read the `timings` object that llama.cpp returns with every response. They only measure: they never start or configure the server, so each configuration is started by hand (or with `nano.sh` options) on a fresh server, then benchmarked.
+
+**Generation speed: `tools/bench_chat.py`** (the number in every "Generation" column)
+
+- Sends 4 fixed chat requests to `/v1/chat/completions`, one after the other: a Python coding task, a French explanation, a reasoning puzzle and a technical comparison.
+- Each request asks for `reasoning_effort: high` (the server default is `low`), `max_tokens` 600 and a fixed seed (1000 to 1003). The 600 tokens include the reasoning.
+- Sampling is the server's normal sampling (temperature 1.0, top-p 1.0, min-p 0.005), so the text is the same kind the UI gets.
+- For each request it prints `predicted_per_second`, then the **median** of the 4 (and the mean). With speculative decoding it also sums `draft_n` / `draft_n_accepted` into an acceptance rate.
+- Options: `--port`, `--tokens`, `--effort`, `--label`.
 
 Realistic prompts matter for speculative decoding, whose gain depends on how predictable the text is. Synthetic or repetitive prompts make it look much better than it is.
 
-The tests ran at 64k context (32k for the MTP tests): other applications were using ~700 MB of VRAM at the time, so 131k no longer fit. Context size reserves memory but does not change speed: 32k and 64k gave the same results (40.5 vs 40.4 tok/s).
+**Prompt reading: `tools/bench.py`**, run by `./nano.sh bench` (the number in every "Prompt" column)
+
+- Builds one synthetic prompt: "Summarize the following text" followed by a 2-sentence paragraph repeated 120 times, about 3,100 tokens.
+- Sends it 3 times to the raw `/completion` endpoint with `cache_prompt: false` and a different `[i]` prefix, so the whole prompt is read again each run.
+- Asks for 512 tokens with `ignore_eos: true` and temperature 0, so every run generates exactly 512 tokens.
+- Prints prompt and generation speed per run, then the median of each. Its generation figure is not the one reported here: the repeated text is easier to predict than real chat and the output is greedy.
+- Options: `--port`, `--runs`, `--repeat` (prompt size), `--tokens`, `--label`.
+
+**Limits to keep in mind**
+
+- **Context size is allocated, not filled.** "131k context" is the `-c` value. The benchmark conversations are short (a few hundred tokens of prompt, 600 generated), so the speeds are those of the start of a conversation. Generation slows down as a conversation grows, partly because sparse attention is not used yet (see below).
+- **Run-to-run noise is about ±0.5 tok/s.** Each configuration was measured once (4 requests). For example, the same `--fast` setup gave 51.5 in the tuning table and 51.1 when measured again through `nano.sh --fast`. Differences under ~1 tok/s are not significant.
+- **Outputs differ between configurations** at temperature 1.0 (and the expert cache changes GPU rounding), so the 4 answers do not have exactly the same length or content from one row to the next.
+
+The round 1 tests ran at 64k context (32k for the MTP tests): other applications were using ~700 MB of VRAM at the time, so 131k no longer fit. Context size reserves memory but does not change speed: 32k and 64k gave the same results (40.5 vs 40.4 tok/s). Round 2 ran at 131k.
 
 ## Results
 
@@ -81,7 +103,7 @@ python3 tools/bench_chat.py --label mine   # generation on realistic chat
 ./nano.sh bench                            # prompt reading + generation on a fixed 3k prompt
 ```
 
-## Round 2: GPU expert cache (+27% more)
+## Round 2: GPU expert cache (+27% over round 1)
 
 All runs at **131072 context**. A [research pass](https://github.com/ggml-org/llama.cpp/blob/b13494/docs/moe-cache.md) found llama.cpp's MoE expert cache (PR [#29887](https://github.com/ggml-org/llama.cpp/pull/29887)), which is in b13494. It keeps the most used experts in VRAM, and during generation it also reuses the compute buffer that the 2048-token prompt batch needs.
 
@@ -95,6 +117,40 @@ All runs at **131072 context**. A [research pass](https://github.com/ggml-org/ll
 | same, 8 threads (one per performance core, `-C 0x5555`) | 51.5 | 872 | 9.31 GB |
 | same, cache 512 MiB | **52.1** | 880 | 9.56 GB |
 | `--no-host` (CPU-repacked MXFP4 experts), no cache | 40.3 | 152 | |
+
+### How 52 tok/s was reached, step by step
+
+Each step keeps everything from the previous one. All at 131072 context, same model, same quantization, same 10 active experts.
+
+| Step | What changes | Generation | Gain |
+|---|---|---|---|
+| 0. Round 1 best | experts in RAM (`-ot exps=CPU`), mmap, 16 threads pinned to the performance cores (`-t 16 -C 0xffff --cpu-strict 1`) | 40.2 tok/s | |
+| 1. Pinned RAM | `-cmoe` (same expert placement as `-ot exps=CPU`) and `-lm none`: the weights are copied into pinned RAM instead of memory-mapped | 40.6 tok/s | +1% (prompt +25%) |
+| 2. GPU expert cache | `--moe-cache-mib 256 --moe-cache-cpu-share 0.8`, prompt batch kept at `-ub 2048` | 50.0 tok/s | +23% |
+| 3. One thread per core | `-t 8 -C 0x5555 --cpu-strict 1`: CPUs 0, 2, ..., 14, the first hardware thread of each performance core | 51.5 tok/s | +3% |
+| 4. Bigger cache | `--moe-cache-mib 512` (+250 MB VRAM) | **52.1 tok/s** | +1% |
+
+Step 2 is nearly all of the gain. Each token uses 10 of the 512 routed experts of every layer. Without the cache, the CPU computes all of them from RAM, and RAM bandwidth sets the speed. With the cache, the most used experts live in VRAM and the GPU computes them: ~53% of the expert lookups hit the cache. Of the misses, 80% are computed by the CPU from RAM and 20% are uploaded to the GPU over PCIe. So the CPU reads well under half of the expert weights it read before.
+
+Step 3 inverts the round 1 result, where 16 threads beat 8. Why was not investigated: one plausible reason is that with less CPU work per token, the cost of syncing 16 threads outweighs what the second hardware thread of each core adds.
+
+Step 4 is +0.6 tok/s, about the run-to-run noise. That is why `--fast` uses 256 MiB, and 512 MiB is an option for when VRAM allows it.
+
+The full command of the 52.1 tok/s run, as `nano.sh start --fast --moe-cache 512` builds it on this machine:
+
+```bash
+llama-server -m models/<model>/<model>-00001-of-00002.gguf --alias mistral-5-nano \
+  -ngl 99 -cmoe --moe-cache-mib 512 --moe-cache-cpu-share 0.8 \
+  -fa on -lm none \
+  -c 131072 -np 2 -t 8 -C 0x5555 --cpu-strict 1 \
+  -b 2048 -ub 2048 --kv-unified \
+  --jinja --chat-template-file config/chat-template.jinja \
+  --temp 1.0 --top-p 1.0 --min-p 0.005
+```
+
+Then `python3 tools/bench_chat.py` for generation and `./nano.sh bench` for prompt reading.
+
+### Notes on the tuning table
 
 - **CPU share:** the fraction of cache misses the CPU computes from RAM instead of uploading the expert over PCIe. PCIe 4.0 (~25 GB/s) is slower than the CPU reading RAM, so 0.8 is best. The hit rate is ~53%.
 - **Explicit `--moe-cache-mib` beats `--moe-cache-fit`:** fit lowers the prompt batch to 1024, which costs ~25% prompt speed.
